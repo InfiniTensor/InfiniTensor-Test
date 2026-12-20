@@ -7,15 +7,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 
 from infinitensor_test.config import get_settings
 from infinitensor_test.models.catalog import ModelCatalog
-from infinitensor_test.models.spec import ModelSource, ModelCategory
-from infinitensor_test.runner.engine import TestEngine
+from infinitensor_test.models.spec import ModelCategory, ModelSource
+from infinitensor_test.runner.subprocess_runner import SubprocessTestEngine
 
 
-def main():
+def main(argv=None):
     p = argparse.ArgumentParser(prog="infinitensor-test-run",
                                   description="Run InfiniTensor test suite")
     p.add_argument("--suite", default=None,
@@ -34,12 +35,20 @@ def main():
                     help="Compare against onnxruntime")
     p.add_argument("--tolerance", type=float, default=1e-3,
                     help="Correctness tolerance (default 1e-3)")
-    p.add_argument("--backend", default="cuda", choices=["cuda", "cpu"])
+    p.add_argument("--backend", help="InfiniRT device name, cpu or cuda (alias for nvidia)")
+    p.add_argument("--device-id", type=int, default=0)
     p.add_argument("--iterations", type=int, default=1)
     p.add_argument("--warmup", type=int, default=0)
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--no-progress", action="store_true")
-    args = p.parse_args()
+    args = p.parse_args(argv)
+
+    if not math.isfinite(args.tolerance) or args.tolerance < 0:
+        p.error("tolerance must be finite and nonnegative")
+    if args.device_id < 0 or args.warmup < 0 or args.iterations < 1:
+        p.error("invalid device index or iteration count")
+    if args.limit is not None and args.limit < 1:
+        p.error("limit must be positive")
 
     settings = get_settings()
     settings.ensure_dirs()
@@ -55,29 +64,21 @@ def main():
         from infinitensor_test.utils.suites import get_suite
         s = get_suite(args.suite)
         if s.sources and not args.sources:
-            args.sources = s.sources
+            # Suites describe collection plugins. At execution time a family
+            # can have been collected via either the full or a subset plugin.
+            args.sources = [
+                next((family for family in ModelSource if source.startswith(family.value + "_")), source)
+                for source in s.sources
+            ]
         if s.limit and not args.limit:
             args.limit = s.limit
         if s.check_correctness and not args.check_correctness:
             args.check_correctness = True
 
     # Apply filters
-    # Translate source-plugin ids to ModelSource enums by querying the registry.
-    from infinitensor_test.models.registry import get_all_sources
-    sources_enum = []
-    if args.sources:
-        for sid in args.sources:
-            try:
-                from infinitensor_test.models.registry import get_source
-                fn = get_source(sid)
-                for s in fn({}):
-                    if s.source not in sources_enum:
-                        sources_enum.append(s.source)
-            except KeyError:
-                pass
     cats_enum = [ModelCategory(x) for x in (args.categories or [])]
     catalog = catalog.filter(
-        sources=sources_enum or None,
+        sources=args.sources,
         categories=cats_enum or None,
         tags=args.tags,
         name_glob=args.name_glob,
@@ -86,20 +87,15 @@ def main():
     )
     print(f"Running {len(catalog)} models", file=sys.stderr)
 
-    # Build engine
-    try:
-        engine = TestEngine(
-            settings=settings,
-            backend=args.backend,
-            check_correctness=args.check_correctness,
-            tolerance=args.tolerance,
-            warmup=args.warmup,
-            iterations=args.iterations,
-            seed=args.seed,
-        )
-    except RuntimeError as e:
-        print(f"Engine init failed: {e}", file=sys.stderr)
-        return 2
+    if not len(catalog):
+        return 1
+
+    engine = SubprocessTestEngine(
+        settings=settings, backend=args.backend or settings.backend, device_id=args.device_id,
+        check_correctness=args.check_correctness, tolerance=args.tolerance,
+        warmup=args.warmup, iterations=args.iterations, seed=args.seed,
+        timeout_s=settings.inference_timeout_s,
+    )
 
     # Run
     summary = engine.run_catalog(
@@ -108,7 +104,7 @@ def main():
         progress_every=0 if args.no_progress else 50,
     )
     print(json.dumps(summary.to_dict(), indent=2, default=str))
-    return 0
+    return 0 if summary.total and summary.by_status.get("ok", 0) == summary.total else 1
 
 
 if __name__ == "__main__":

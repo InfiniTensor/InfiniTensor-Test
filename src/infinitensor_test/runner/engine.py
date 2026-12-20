@@ -21,20 +21,21 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import sys
 import time
-import traceback
 import uuid
 from collections import Counter
-from pathlib import Path
-from typing import Optional, List, Dict, Any, Iterable, Callable
+from typing import Optional, List
 
 import numpy as np
 
 from infinitensor_test.config import Settings
 from infinitensor_test.models.catalog import ModelCatalog
 from infinitensor_test.models.spec import ModelSpec
+from infinitensor_test.artifacts import digest
+from infinitensor_test.models.validation import (
+    ModelValidationError, array_info, prepare_reference_inputs, run_reference,
+)
 from infinitensor_test.runner.result import (
     TestResult,
     TestStatus,
@@ -87,23 +88,48 @@ def _import_infinitensor():
 
 
 # ---------------------------------------------------------------------------
-# Reference (for correctness)
+# Device execution and comparison
 # ---------------------------------------------------------------------------
 
-def _build_reference_output(model_path: Path, input_arr: np.ndarray, provider: str = "CPUExecutionProvider"):
-    """Run a model through onnxruntime. Returns (output_array, input_name)
-    or raises an exception.
+def make_runtime(backend, device, index=0):
+    """Map the historical CUDA CLI spelling to the InfiniRT device name."""
+    return backend.runtime("nvidia" if device == "cuda" else device, index)
 
-    The caller is responsible for filling in `input_name` based on the
-    model metadata.
-    """
-    import onnxruntime as ort
-    so = ort.SessionOptions()
-    so.log_severity_level = 3  # errors only
-    sess = ort.InferenceSession(str(model_path), sess_options=so, providers=[provider])
-    inp_meta = sess.get_inputs()[0]
-    out = sess.run(None, {inp_meta.name: input_arr})[0]
-    return out, inp_meta.name
+
+def _compare_outputs(outputs, reference, result, tolerance):
+    """Compare without broadcasting or coercing integer identifiers to floats."""
+    result.reference_runtime = "onnxruntime"
+    result.tolerance_threshold = tolerance
+    if not reference or outputs.keys() != reference.keys():
+        raise ValueError("device and reference output names differ")
+    result.max_abs_diff = result.max_rel_diff = 0.0
+    for name, expected in reference.items():
+        actual = outputs[name]
+        if actual.shape != expected.shape or actual.dtype != expected.dtype:
+            raise ValueError(f"{name}: expected {expected.dtype} {expected.shape}, "
+                             f"got {actual.dtype} {actual.shape}")
+        if not np.issubdtype(expected.dtype, np.floating):
+            if not np.array_equal(actual, expected):
+                # Avoid lossy float conversion even for 64-bit identifiers.
+                result.max_abs_diff = result.max_rel_diff = None
+                raise ValueError(f"{name}: expected an exact match")
+            continue
+
+        a, b = actual.astype(np.float64), expected.astype(np.float64)
+        diff = np.abs(a - b)
+        result.max_abs_diff = max(result.max_abs_diff, float(diff.max()))
+        rel = diff / np.maximum(np.abs(b), 1e-9)
+        result.max_rel_diff = max(result.max_rel_diff, float(rel.max()))
+        matches = np.allclose(a, b, atol=tolerance, rtol=tolerance)
+        # Scaling first keeps the norm finite for large float64 values.
+        a /= np.max(np.abs(a)) or 1
+        b /= np.max(np.abs(b)) or 1
+        cosine = float(np.vdot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-9))
+        if result.cosine_similarity is None or cosine < result.cosine_similarity:
+            result.cosine_similarity = cosine
+        if not matches:
+            raise ValueError(f"{name}: diverged from onnxruntime")
+    result.tolerance_passed = True
 
 
 # ---------------------------------------------------------------------------
@@ -128,9 +154,15 @@ class TestEngine:
         iterations: int = 1,
         max_inference_time_s: float = 60.0,
         seed: Optional[int] = None,
+        device_id: int = 0,
     ):
         self.settings = settings
         self.backend = backend
+        self.device_id = device_id
+        if not np.isfinite(tolerance) or tolerance < 0:
+            raise ValueError("tolerance must be finite and nonnegative")
+        if device_id < 0 or warmup < 0 or iterations < 1:
+            raise ValueError("invalid device index or iteration count")
         self.check_correctness = check_correctness
         self.tolerance = tolerance
         self.warmup = warmup
@@ -156,7 +188,6 @@ class TestEngine:
                               TestStatus.SKIP, error_message="negative fixture; collection validation only")
         onnx, OnnxStub, backend_mod = _import_infinitensor()
         run_id = uuid.uuid4().hex[:16]
-        rng = np.random.default_rng(self.seed)
 
         base = TestResult(
             run_id=run_id,
@@ -190,12 +221,35 @@ class TestEngine:
             base.total_time_s = time.time() - t_total0
             return base
 
-        # 2. Compile (build OnnxStub)
+        # Bind exactly the invocation used by collection, before the importer
+        # can simplify the graph. Specialize unknown input dimensions only.
         try:
-            be = self._make_backend(backend_mod)
+            inputs, symbols = prepare_reference_inputs(model_proto, spec, self.seed)
+            fingerprint = spec.metadata.get("validation", {}).get("inputs_sha256")
+            if spec.metadata.get("input_file") and fingerprint and digest(array_info(inputs)) != fingerprint:
+                raise ModelValidationError("input_configuration_error", "NPZ inputs changed since collection")
+            if inputs:
+                base.input_shape = list(next(iter(inputs.values())).shape)
+            if self.check_correctness:
+                reference = run_reference(spec.path, model_proto, inputs, symbols)
+            for info in model_proto.graph.input:
+                if info.name in inputs:
+                    for dim, size in zip(info.type.tensor_type.shape.dim, inputs[info.name].shape):
+                        if not dim.HasField("dim_value"):
+                            dim.dim_value = size
+        except Exception as e:
+            base.error_type = getattr(e, "stage", type(e).__name__)
+            base.error_message = str(e)[:300]
+            base.total_time_s = time.time() - t_total0
+            return base
+
+        try:
+            be = make_runtime(backend_mod, self.backend, self.device_id)
             t0 = time.time()
             stub = OnnxStub(model_proto, be)
             base.compile_time_s = time.time() - t0
+            if inputs.keys() != stub.inputs.keys():
+                raise ValueError("stub inputs do not match ONNX runtime inputs")
         except Exception as e:
             base.status = TestStatus.COMPILE_FAIL
             base.error_type = type(e).__name__
@@ -203,90 +257,35 @@ class TestEngine:
             base.total_time_s = time.time() - t_total0
             return base
 
-        # 3. Prepare input
         try:
-            first_in = next(iter(stub.inputs.values()))
-            shape = list(first_in.shape())
-            fixed_shape = [d if d > 0 else 1 for d in shape]
-            input_arr = rng.random(fixed_shape).astype(np.float32)
-            base.input_shape = fixed_shape
-        except Exception as e:
-            base.status = TestStatus.ERROR
-            base.error_type = type(e).__name__
-            base.error_message = f"input prep: {str(e)[:200]}"
-            base.total_time_s = time.time() - t_total0
-            return base
-
-        # Optional correctness reference (computed once)
-        ref_output = None
-        if self.check_correctness:
-            try:
-                ref_output, _ = _build_reference_output(spec.path, input_arr)
-            except Exception as e:
-                # Reference failure isn't fatal - just disable comparison
-                log.debug(f"reference failed for {spec.name}: {e}")
-                ref_output = None
-
-        # 4. Run (with optional warmup)
-        try:
-            for _ in range(self.warmup):
-                first_in.copyin_numpy(input_arr)
+            for _ in range(self.warmup + self.iterations):
+                for name, value in inputs.items():
+                    stub.inputs[name].copyin_numpy(value)
+                t0 = time.perf_counter()
                 stub.run()
-            # Timed iterations
-            times = []
-            out = None
-            for _ in range(max(self.iterations, 1)):
-                first_in.copyin_numpy(input_arr)
-                t0 = time.time()
-                stub.run()
-                times.append(time.time() - t0)
-            t1 = time.time()
-            base.inference_time_s = times[-1]
-            out = next(iter(stub.outputs.values())).copyout_numpy()
-            base.output_shape = list(out.shape)
+                base.inference_time_s = time.perf_counter() - t0
+            outputs = {name: tensor.copyout_numpy() for name, tensor in stub.outputs.items()}
+            if self.check_correctness:
+                base.status = TestStatus.INCORRECT
+                base.tolerance_passed = False
+            expected_names = {info.name for info in model_proto.graph.output}
+            if not outputs or outputs.keys() != expected_names:
+                raise ValueError("stub outputs do not match ONNX graph outputs")
+            for name, value in outputs.items():
+                if not value.size or not np.isfinite(value).all():
+                    raise ValueError(f"{name}: empty or nonfinite output")
+            base.output_shape = list(next(iter(outputs.values())).shape)
+            if self.check_correctness:
+                _compare_outputs(outputs, reference, base, self.tolerance)
             base.status = TestStatus.OK
         except Exception as e:
-            base.status = TestStatus.INFER_FAIL
+            if base.status == TestStatus.ERROR:
+                base.status = TestStatus.INFER_FAIL
             base.error_type = type(e).__name__
             base.error_message = str(e)[:300]
-            base.total_time_s = time.time() - t_total0
-            return base
-
-        # 5. Correctness check
-        if self.check_correctness and ref_output is not None and out is not None:
-            try:
-                max_diff = float(np.abs(out.astype(np.float32) - ref_output.astype(np.float32)).max())
-                ref_abs_max = float(np.abs(ref_output).max())
-                rel = max_diff / (ref_abs_max + 1e-9)
-                # Cosine similarity
-                a = out.astype(np.float32).ravel()
-                b = ref_output.astype(np.float32).ravel()
-                cos = float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-9))
-                base.max_abs_diff = max_diff
-                base.max_rel_diff = rel
-                base.cosine_similarity = cos
-                base.reference_runtime = "onnxruntime"
-                base.tolerance_threshold = self.tolerance
-                # Pass tolerance: either abs diff below threshold, OR rel below threshold
-                pass_tol = (max_diff < self.tolerance) or (rel < self.tolerance * 10)
-                base.tolerance_passed = pass_tol
-                if not pass_tol:
-                    # Only flag as INCORRECT if it ran successfully but diverged
-                    # (don't downgrade OK status to INCORRECT — keep both signals)
-                    base.metadata["correctness_note"] = "diverged from onnxruntime"
-            except Exception as e:
-                base.metadata["correctness_error"] = str(e)[:120]
 
         base.total_time_s = time.time() - t_total0
         return base
-
-    def _make_backend(self, backend_mod):
-        if self.backend == "cuda":
-            return backend_mod.cuda_runtime()
-        elif self.backend == "cpu":
-            return backend_mod.cpu_runtime()
-        else:
-            raise ValueError(f"unknown backend: {self.backend}")
 
     # ------------------------------------------------------------------
     # Run a full catalog
@@ -356,7 +355,7 @@ class TestEngine:
         else:
             p50 = p90 = p99 = mean = 0.0
 
-        correctness_results = [r for r in results if r.max_abs_diff is not None]
+        correctness_results = [r for r in results if r.tolerance_passed is not None]
         n_correctness = len(correctness_results)
         n_within_tol = sum(1 for r in correctness_results if r.tolerance_passed)
         max_diff = max((r.max_abs_diff or 0) for r in correctness_results) if correctness_results else 0.0

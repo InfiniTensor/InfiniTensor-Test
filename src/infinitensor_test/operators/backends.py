@@ -304,12 +304,9 @@ class InfiniTensorBackend(Backend):
     def _stub(self, spec):
         from pyinfinitensor.onnx import OnnxStub  # type: ignore
         import backend as inf_backend  # type: ignore
+        from infinitensor_test.runner.engine import make_runtime
         model = _build_single_op_model(spec)
-        if self.target == "cuda":
-            runtime = inf_backend.cuda_runtime()
-        else:
-            runtime = inf_backend.cpu_runtime()
-        return OnnxStub(model, runtime)
+        return OnnxStub(model, make_runtime(inf_backend, self.target))
 
     def run(self, spec, inputs_data):
         stub = self._stub(spec)

@@ -155,6 +155,15 @@ def validate_reference(path, spec=None, seed=42):
     except Exception as error:
         raise ModelValidationError("invalid_model", str(error)) from error
     inputs, symbols = prepare_reference_inputs(model, spec, seed)
+    outputs = run_reference(path, model, inputs, symbols)
+    return {"state": "valid", "checker": "onnx_full_check", "onnx_version": onnx.__version__,
+            "reference": "passed", "onnxruntime_version": ort.__version__,
+            "inputs_sha256": digest(array_info(inputs)), "inputs": array_info(inputs),
+            "outputs": array_info(outputs)}
+
+
+def run_reference(path, model, inputs, symbols):
+    """Run the collected invocation and validate every named CPU output."""
     try:
         options = ort.SessionOptions()
         options.intra_op_num_threads = options.inter_op_num_threads = 1
@@ -167,10 +176,6 @@ def validate_reference(path, spec=None, seed=42):
             raise ValueError("reference output count does not match the graph")
         for info, value in zip(model.graph.output, outputs):
             _check_array(value, info, symbols)
-        outputs = dict(zip(names, outputs))
+        return dict(zip(names, outputs))
     except Exception as error:
         raise ModelValidationError("reference_failure", str(error)) from error
-    return {"state": "valid", "checker": "onnx_full_check", "onnx_version": onnx.__version__,
-            "reference": "passed", "onnxruntime_version": ort.__version__,
-            "inputs_sha256": digest(array_info(inputs)), "inputs": array_info(inputs),
-            "outputs": array_info(outputs)}

@@ -12,7 +12,6 @@ Run with:
 from __future__ import annotations
 
 import pytest
-import numpy as np
 
 from infinitensor_test.runner.result import TestStatus
 
@@ -22,13 +21,11 @@ pytestmark = pytest.mark.correctness
 
 # Smoke test: just a handful of small models
 def test_correctness_smoke(engine, catalog_smoke, tmp_path):
-    """Run a smoke subset and check at least one model passes correctness."""
-    results = []
+    """Every selected smoke model must match its reference."""
+    checked = type(engine)(engine.settings, backend=engine.backend, check_correctness=True)
     for spec in catalog_smoke:
-        r = engine.run_one(spec, suite="correctness_smoke")
-        results.append(r)
-    assert any(r.status == TestStatus.OK for r in results), \
-        "No models compiled successfully in smoke set"
+        result = checked.run_one(spec, suite="correctness_smoke")
+        assert result.status == TestStatus.OK and result.tolerance_passed, result.error_message
 
 
 # Parametrized correctness test over all torchvision classifiers
@@ -51,24 +48,18 @@ def test_correctness_torchvision_sample(engine, catalog_torchvision, spec_index)
         tolerance=1e-3,
     )
     r = engine_check.run_one(spec, suite="correctness_torchvision")
-    if r.status != TestStatus.OK:
-        pytest.skip(f"model {spec.name} did not compile/run: {r.error_message}")
-    if r.max_abs_diff is None:
-        pytest.skip("correctness reference unavailable")
-    # Tolerance: abs diff < 1e-3 OR rel diff < 1e-2
-    assert (r.max_abs_diff < 1e-3) or (r.max_rel_diff < 1e-2), \
-        f"{spec.name}: abs={r.max_abs_diff} rel={r.max_rel_diff}"
+    assert r.status == TestStatus.OK and r.tolerance_passed, r.error_message
 
 
 # Op-level test: single op models should be exact (bit-equal within fp32 noise)
 @pytest.mark.parametrize("op_name", [
     "reshape", "flatten", "transpose", "identity", "squeeze", "unsqueeze",
     "tanh", "sigmoid", "relu", "softmax", "layernorm", "batchnorm",
-    "matmul", "gemm", "global_avgpool",
+    "matmul", "gemm", "globalaveragepool",
 ])
 def test_synthetic_op_exactness(engine, catalog_synthetic, op_name):
     """Synthetic single-op models should match onnxruntime to fp32 noise."""
-    matching = [s for s in catalog_synthetic if op_name in s.name]
+    matching = [s for s in catalog_synthetic if s.name.lower().startswith(f"synth_{op_name}_")]
     if not matching:
         pytest.skip(f"no synthetic {op_name} models in catalog")
     engine_check = type(engine)(
@@ -80,9 +71,4 @@ def test_synthetic_op_exactness(engine, catalog_synthetic, op_name):
     # Test the first matching spec
     spec = matching[0]
     r = engine_check.run_one(spec, suite="op_exactness")
-    if r.status != TestStatus.OK:
-        pytest.skip(f"model {spec.name} did not run: {r.error_message}")
-    assert r.max_abs_diff is not None, "correctness not checked"
-    # Single-op should be within 1e-5 absolute
-    assert r.max_abs_diff < 1e-3, \
-        f"{spec.name}: abs={r.max_abs_diff}"
+    assert r.status == TestStatus.OK and r.tolerance_passed, r.error_message

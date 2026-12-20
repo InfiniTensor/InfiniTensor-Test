@@ -259,3 +259,120 @@ def test_reference_failure_removes_previous_success_evidence(tmp_path, monkeypat
     assert "validation" not in spec.metadata and "cache_hit" not in spec.metadata
     assert "model_sha256" not in spec.metadata
     assert spec.metadata["collection_error_code"] == "reference_failure"
+
+
+@pytest.mark.parametrize("fault", [None, "lost_input", "missing", "shape", "dtype", "float",
+                                   "integer", "bool", "empty", "nonfinite", "reference", "changed_npz"])
+def test_device_checks_named_collected_invocation(tmp_path, monkeypatch, fault):
+    from unittest.mock import Mock
+    from infinitensor_test.runner import engine
+    from infinitensor_test.runner.result import TestStatus
+
+    values = {"x": np.array([1e5, 0], np.float32),
+              "ids": np.array([2**60, 42], np.int64),
+              "mask": np.array([False, True])}
+    path = tmp_path / "inputs.npz"
+    np.savez(path, **values)
+    _, spec = fixture(tmp_path, metadata={"input_file": str(path)})
+    types = {"x": T.FLOAT, "ids": T.INT64, "mask": T.BOOL}
+    graph = h.make_graph(
+        [h.make_node("Identity", [k], [k + "_out"]) for k in types], "named",
+        [h.make_tensor_value_info(k, t, ["n"]) for k, t in types.items()],
+        [h.make_tensor_value_info(k + "_out", t, ["n"]) for k, t in types.items()])
+    onnx.save(h.make_model_gen_version(graph, opset_imports=[h.make_opsetid("", 18)]), spec.path)
+    spec.metadata["validation"] = validation.validate_reference(spec.path, spec)
+    if fault == "changed_npz":
+        values["ids"][0] += 1
+        np.savez(path, **values)
+    stub, backend = Mock(), Mock()
+    stub.inputs = {k: Mock() for k in reversed(values)}
+    stub.outputs = {k + "_out": Mock() for k in reversed(values)}
+    actual = {k: a.copy() for k, a in values.items()}
+    if fault == "lost_input":
+        del stub.inputs["ids"]
+    elif fault == "missing":
+        del stub.outputs["mask_out"]
+    elif fault == "shape":
+        actual["x"] = actual["x"][None]
+    elif fault == "dtype":
+        actual["ids"] = actual["ids"].astype(np.float64)
+    elif fault == "float":
+        actual["x"][1] = 1
+    elif fault == "integer":
+        actual["ids"][0] += 1
+    elif fault == "bool":
+        actual["mask"][0] = True
+    elif fault == "empty":
+        actual["x"] = actual["x"][:0]
+    elif fault == "nonfinite":
+        actual["x"][0] = np.nan
+    elif fault == "reference":
+        monkeypatch.setattr(validation.ort, "InferenceSession", Mock(side_effect=RuntimeError()))
+    for key, value in actual.items():
+        if key + "_out" in stub.outputs:
+            stub.outputs[key + "_out"].copyout_numpy.return_value = value
+    monkeypatch.setattr(engine, "_ensure_infinitensor_importable", lambda _: True)
+    monkeypatch.setattr(engine, "_import_infinitensor", lambda: (onnx, Mock(return_value=stub), backend))
+    runner = engine.TestEngine(Settings.from_dict({}), device_id=2, check_correctness=True, warmup=1)
+    result = runner.run_one(spec)
+    if fault in ("reference", "changed_npz"):
+        assert result.status == TestStatus.ERROR
+        assert result.error_type == ("reference_failure" if fault == "reference" else "input_configuration_error")
+        stub.run.assert_not_called()
+        return
+    backend.runtime.assert_called_once_with("nvidia", 2)
+    if fault == "lost_input":
+        assert result.status == TestStatus.COMPILE_FAIL
+        return
+    for name, tensor in stub.inputs.items():
+        assert tensor.copyin_numpy.call_count == 2
+        np.testing.assert_array_equal(tensor.copyin_numpy.call_args.args[0], values[name])
+    assert result.status == (TestStatus.INCORRECT if fault else TestStatus.OK)
+    assert result.tolerance_passed is (fault is None)
+
+
+def test_device_cli_isolates_worker_and_propagates_failure(tmp_path, monkeypatch):
+    from infinitensor_test.scripts import run
+
+    cfg = Settings.from_dict({"data_dir": tmp_path, "infinitensor_python_path": tmp_path})
+    _, spec = fixture(tmp_path)
+    spec.source = ModelSource.PADDLEOCR
+    ModelCatalog(cfg.models_dir, [spec]).save()
+    monkeypatch.setattr(run, "get_settings", lambda: cfg)
+    # Exercise the real worker and ORT without requiring a device.
+    (tmp_path / "backend.py").write_text("def runtime(device, index): return device, index")
+    package = tmp_path / "pyinfinitensor"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    (package / "onnx.py").write_text("""
+import os
+class OnnxStub:
+    def __init__(self, model, runtime):
+        assert runtime == ("nvidia", 2)
+        self.inputs = {"x": self}
+        self.outputs = {"y": self}
+    def copyin_numpy(self, value):
+        self.value = value
+    def run(self):
+        if os.getenv("FAULT") == "crash":
+            os._exit(3)
+    def copyout_numpy(self):
+        return self.value + (1 if os.getenv("FAULT") == "incorrect" else 0)
+""")
+    args = ["--sources", "paddleocr", "--check-correctness", "--device-id", "2"]
+    assert run.main(["--name-glob", "absent"]) == 1
+    synthetic = copy.copy(spec)
+    synthetic.source, synthetic.source_id = ModelSource.SYNTHETIC, "synthetic_elementwise"
+    ModelCatalog(cfg.models_dir, [synthetic]).save()
+    assert run.main(["--suite", "correctness", "--device-id", "2"]) == 0
+    assert run.main(["--suite", "correctness", "--sources", "synthetic_shape"]) == 1
+    ModelCatalog(cfg.models_dir, [spec]).save()
+    for fault, status in [("", "ok"), ("incorrect", "incorrect"), ("crash", "error"),
+                          ("timeout", "timeout")]:
+        monkeypatch.setenv("FAULT", fault)
+        cfg.results_dir = tmp_path / status
+        cfg.inference_timeout_s = 0.001 if fault == "timeout" else 60
+        assert run.main(args) == int(bool(fault))
+        report = json.loads(next(cfg.results_dir.glob("*.json")).read_text())
+        assert report["summary"]["by_status"] == {status: 1}
+        assert report["results"][0]["status"] == status
