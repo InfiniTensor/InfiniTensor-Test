@@ -123,6 +123,8 @@ class RunSummary:
 
     # File results
     results_file: Optional[str] = None
+    backend: Optional[str] = None
+    device_id: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)

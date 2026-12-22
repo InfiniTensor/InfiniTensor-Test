@@ -32,7 +32,7 @@ import numpy as np
 from infinitensor_test.config import Settings
 from infinitensor_test.models.catalog import ModelCatalog
 from infinitensor_test.models.spec import ModelSpec
-from infinitensor_test.artifacts import digest
+from infinitensor_test.artifacts import digest, model_manifest
 from infinitensor_test.models.validation import (
     ModelValidationError, array_info, prepare_reference_inputs, run_reference,
 )
@@ -92,7 +92,9 @@ def _import_infinitensor():
 # ---------------------------------------------------------------------------
 
 def make_runtime(backend, device, index=0):
-    """Map the historical CUDA CLI spelling to the InfiniRT device name."""
+    """runtime("cpu") selects NativeCpu even when InfiniOps is installed."""
+    if device == "infini-cpu":
+        return backend.InfiniRuntime("cpu", index)
     return backend.runtime("nvidia" if device == "cuda" else device, index)
 
 
@@ -102,7 +104,8 @@ def _compare_outputs(outputs, reference, result, tolerance):
     result.tolerance_threshold = tolerance
     if not reference or outputs.keys() != reference.keys():
         raise ValueError("device and reference output names differ")
-    result.max_abs_diff = result.max_rel_diff = 0.0
+    if result.max_abs_diff is None:
+        result.max_abs_diff = result.max_rel_diff = 0.0
     for name, expected in reference.items():
         actual = outputs[name]
         if actual.shape != expected.shape or actual.dtype != expected.dtype:
@@ -199,6 +202,8 @@ class TestEngine:
             status=TestStatus.ERROR,
             tags=list(spec.tags),
             suite=suite,
+            metadata={"backend": self.backend, "device_id": self.device_id,
+                      "source_id": spec.source_id, "task": spec.metadata.get("task", spec.category.value)},
         )
 
         if spec.path is None or not spec.path.exists():
@@ -211,6 +216,9 @@ class TestEngine:
         # 1. Load
         try:
             t0 = time.time()
+            fingerprint = spec.metadata.get("model_sha256")
+            if self.check_correctness and fingerprint and model_manifest(spec.path)["sha256"] != fingerprint:
+                raise ValueError("model or external weights changed since collection")
             model_proto = onnx.load(str(spec.path))
             base.load_time_s = time.time() - t0
             base.n_nodes = len(model_proto.graph.node)
@@ -226,10 +234,12 @@ class TestEngine:
         try:
             inputs, symbols = prepare_reference_inputs(model_proto, spec, self.seed)
             fingerprint = spec.metadata.get("validation", {}).get("inputs_sha256")
-            if spec.metadata.get("input_file") and fingerprint and digest(array_info(inputs)) != fingerprint:
-                raise ModelValidationError("input_configuration_error", "NPZ inputs changed since collection")
+            if fingerprint and (spec.metadata.get("input_file") or suite == "manifest"):
+                if digest(array_info(inputs)) != fingerprint:
+                    raise ModelValidationError("input_configuration_error", "inputs changed since collection")
             if inputs:
                 base.input_shape = list(next(iter(inputs.values())).shape)
+            base.metadata["ops"] = dict(Counter(node.op_type for node in model_proto.graph.node))
             if self.check_correctness:
                 reference = run_reference(spec.path, model_proto, inputs, symbols)
             for info in model_proto.graph.input:
@@ -257,30 +267,32 @@ class TestEngine:
             base.total_time_s = time.time() - t_total0
             return base
 
+        checking = False
         try:
-            for _ in range(self.warmup + self.iterations):
+            expected_names = {info.name for info in model_proto.graph.output}
+            for step in range(-self.warmup, self.iterations):
                 for name, value in inputs.items():
                     stub.inputs[name].copyin_numpy(value)
                 t0 = time.perf_counter()
                 stub.run()
                 base.inference_time_s = time.perf_counter() - t0
-            outputs = {name: tensor.copyout_numpy() for name, tensor in stub.outputs.items()}
-            if self.check_correctness:
-                base.status = TestStatus.INCORRECT
-                base.tolerance_passed = False
-            expected_names = {info.name for info in model_proto.graph.output}
-            if not outputs or outputs.keys() != expected_names:
-                raise ValueError("stub outputs do not match ONNX graph outputs")
-            for name, value in outputs.items():
-                if not value.size or not np.isfinite(value).all():
-                    raise ValueError(f"{name}: empty or nonfinite output")
-            base.output_shape = list(next(iter(outputs.values())).shape)
-            if self.check_correctness:
-                _compare_outputs(outputs, reference, base, self.tolerance)
+                if step < 0 or (not self.check_correctness and step + 1 < self.iterations):
+                    continue
+                outputs = {name: tensor.copyout_numpy() for name, tensor in stub.outputs.items()}
+                checking = self.check_correctness
+                if not outputs or outputs.keys() != expected_names:
+                    raise ValueError("stub outputs do not match ONNX graph outputs")
+                for name, value in outputs.items():
+                    if not value.size or not np.isfinite(value).all():
+                        raise ValueError(f"{name}: empty or nonfinite output")
+                base.output_shape = list(next(iter(outputs.values())).shape)
+                if checking:
+                    _compare_outputs(outputs, reference, base, self.tolerance)
+                    checking = False
             base.status = TestStatus.OK
         except Exception as e:
-            if base.status == TestStatus.ERROR:
-                base.status = TestStatus.INFER_FAIL
+            base.status = TestStatus.INCORRECT if checking else TestStatus.INFER_FAIL
+            base.tolerance_passed = False if checking else None
             base.error_type = type(e).__name__
             base.error_message = str(e)[:300]
 
@@ -360,21 +372,16 @@ class TestEngine:
         n_within_tol = sum(1 for r in correctness_results if r.tolerance_passed)
         max_diff = max((r.max_abs_diff or 0) for r in correctness_results) if correctness_results else 0.0
 
-        # Op coverage: only on OK results to avoid noise
+        # Use pre-simplification counts without reopening models outside the worker.
         ops: Counter = Counter()
         for r in results:
-            if r.status != TestStatus.OK or not r.file_path:
-                continue
-            try:
-                import onnx
-                m = onnx.load(r.file_path)
-                for nn in m.graph.node:
-                    ops[nn.op_type] += 1
-            except Exception:
-                pass
+            if r.status == TestStatus.OK:
+                ops.update(r.metadata.get("ops", {}))
 
         return RunSummary(
             suite=suite,
+            backend=self.backend,
+            device_id=self.device_id,
             run_id=run_id,
             started_at=started_at,
             finished_at=finished_at,

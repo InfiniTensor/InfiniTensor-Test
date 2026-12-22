@@ -66,7 +66,7 @@ SUITES: Dict[str, SuiteConfig] = {
     ),
     "correctness": SuiteConfig(
         name="correctness",
-        description="Correctness check vs onnxruntime (50 small models)",
+        description="Correctness vs ONNX Runtime (up to 50 collected models sampled across tasks)",
         sources=["torchvision", "timm_small", "synthetic_full"],
         limit=50,
         check_correctness=True,

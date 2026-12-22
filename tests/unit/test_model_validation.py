@@ -236,6 +236,7 @@ def test_raw_catalog_device_denominator_excludes_negatives(tmp_path, isolated):
     cfg = Settings.from_dict({"data_dir": str(tmp_path / "run")})
     engine = object.__new__(SubprocessTestEngine if isolated else TestEngine)
     engine.settings = cfg
+    engine.backend, engine.device_id = "cpu", 0
     calls = []
 
     def run_one(spec, suite=None):
@@ -246,6 +247,7 @@ def test_raw_catalog_device_denominator_excludes_negatives(tmp_path, isolated):
     engine.run_one = run_one
     summary = engine.run_catalog(ModelCatalog(cfg.models_dir, [negative, positive]), progress_every=0)
     assert calls == [positive.name] and summary.total == 1
+    assert (summary.backend, summary.device_id) == ("cpu", 0)
 
 
 def test_reference_failure_removes_previous_success_evidence(tmp_path, monkeypatch):
@@ -262,7 +264,8 @@ def test_reference_failure_removes_previous_success_evidence(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("fault", [None, "lost_input", "missing", "shape", "dtype", "float",
-                                   "integer", "bool", "empty", "nonfinite", "reference", "changed_npz"])
+                                   "integer", "bool", "empty", "nonfinite", "reference", "changed_npz",
+                                   "changed_model", "intermittent"])
 def test_device_checks_named_collected_invocation(tmp_path, monkeypatch, fault):
     from unittest.mock import Mock
     from infinitensor_test.runner import engine
@@ -281,6 +284,11 @@ def test_device_checks_named_collected_invocation(tmp_path, monkeypatch, fault):
         [h.make_tensor_value_info(k + "_out", t, ["n"]) for k, t in types.items()])
     onnx.save(h.make_model_gen_version(graph, opset_imports=[h.make_opsetid("", 18)]), spec.path)
     spec.metadata["validation"] = validation.validate_reference(spec.path, spec)
+    if fault == "changed_model":
+        from infinitensor_test.artifacts import model_manifest
+        spec.metadata["model_sha256"] = model_manifest(spec.path)["sha256"]
+        graph.name = "modified"
+        onnx.save(h.make_model_gen_version(graph, opset_imports=[h.make_opsetid("", 18)]), spec.path)
     if fault == "changed_npz":
         values["ids"][0] += 1
         np.savez(path, **values)
@@ -313,8 +321,15 @@ def test_device_checks_named_collected_invocation(tmp_path, monkeypatch, fault):
             stub.outputs[key + "_out"].copyout_numpy.return_value = value
     monkeypatch.setattr(engine, "_ensure_infinitensor_importable", lambda _: True)
     monkeypatch.setattr(engine, "_import_infinitensor", lambda: (onnx, Mock(return_value=stub), backend))
-    runner = engine.TestEngine(Settings.from_dict({}), device_id=2, check_correctness=True, warmup=1)
+    if fault == "intermittent":
+        stub.outputs["x_out"].copyout_numpy.side_effect = [values["x"] + 1, values["x"]]
+    runner = engine.TestEngine(Settings.from_dict({}), device_id=2, check_correctness=True, warmup=1,
+                               iterations=2 if fault == "intermittent" else 1)
     result = runner.run_one(spec)
+    if fault == "changed_model":
+        assert result.status == TestStatus.LOAD_FAIL and "changed" in result.error_message
+        stub.run.assert_not_called()
+        return
     if fault in ("reference", "changed_npz"):
         assert result.status == TestStatus.ERROR
         assert result.error_type == ("reference_failure" if fault == "reference" else "input_configuration_error")
@@ -329,6 +344,16 @@ def test_device_checks_named_collected_invocation(tmp_path, monkeypatch, fault):
         np.testing.assert_array_equal(tensor.copyin_numpy.call_args.args[0], values[name])
     assert result.status == (TestStatus.INCORRECT if fault else TestStatus.OK)
     assert result.tolerance_passed is (fault is None)
+    if fault == "intermittent":
+        assert "diverged" in result.error_message
+
+
+def test_correctness_sampling_interleaves_tasks(tmp_path):
+    from infinitensor_test.scripts.run import _sample_tasks
+
+    specs = [fixture(tmp_path, metadata={"task": task})[1] for task in ("audio", "audio", "text")]
+    sample = _sample_tasks(ModelCatalog(tmp_path, specs), 2)
+    assert [s.metadata["task"] for s in sample] == ["audio", "text"]
 
 
 def test_device_cli_isolates_worker_and_propagates_failure(tmp_path, monkeypatch):
@@ -366,6 +391,22 @@ class OnnxStub:
     ModelCatalog(cfg.models_dir, [synthetic]).save()
     assert run.main(["--suite", "correctness", "--device-id", "2"]) == 0
     assert run.main(["--suite", "correctness", "--sources", "synthetic_shape"]) == 1
+    spec.size_hint_bytes = 100 * 1024**2
+    ModelCatalog(cfg.models_dir, [spec]).save()
+    assert run.main(["--suite", "full", "--check-correctness", "--device-id", "2"]) == 0
+    assert run.main(["--suite", "correctness", "--device-id", "2"]) == 0
+    manifest = tmp_path / "selection.json"
+    row = {"source": "paddleocr", "name": spec.name}
+    manifest.write_text(json.dumps({"models": [row]}))
+    monkeypatch.setenv("FAULT", "incorrect")
+    assert run.main(["--manifest", str(manifest), "--device-id", "2"]) == 1
+    result = json.loads(next(cfg.results_dir.glob("manifest_*.json")).read_text())
+    assert result["summary"]["by_status"] == {"incorrect": 1}
+    for rows in ([row, row], [row, dict(row, name="absent")], [dict(row, inputs_sha256="changed")]):
+        manifest.write_text(json.dumps({"models": rows}))
+        with pytest.raises(SystemExit, match="2"):
+            run.main(["--manifest", str(manifest)])
+    spec.size_hint_bytes = 0
     ModelCatalog(cfg.models_dir, [spec]).save()
     for fault, status in [("", "ok"), ("incorrect", "incorrect"), ("crash", "error"),
                           ("timeout", "timeout")]:
