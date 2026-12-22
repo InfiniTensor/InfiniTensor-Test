@@ -45,6 +45,7 @@ class ModelCategory(str, enum.Enum):
     INSTANCE_SEGMENTATION = "instance_segmentation"
     SPEECH_RECOGNITION = "speech_recognition"
     AUDIO_SEPARATION = "audio_separation"
+    FEATURE_EXTRACTION = "feature_extraction"
     TEXT_CLASSIFICATION = "text_classification"
     TOKEN_CLASSIFICATION = "token_classification"
     QUESTION_ANSWERING = "question_answering"

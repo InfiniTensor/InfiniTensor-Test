@@ -1,18 +1,25 @@
 # InfiniTensor-Test
 
-The [general corpus](catalogs/real-networks.json) and [Paddle corpus](catalogs/paddle-networks.json)
-contain **1,422 deduplicated network configurations across 21 tasks** (1,409 + 13),
-including OCR, table structure, image matting, text, audio, video and optical flow,
-validated with ONNX checks, ONNX Runtime and all-output PyTorch/ONNX comparison.
-The 548 synthetic positives and 18 negatives are counted separately. See
+The [general](catalogs/real-networks.json), [Paddle](catalogs/paddle-networks.json),
+[encoder](catalogs/encoders.json) and [segmentation](catalogs/segmentation.json) manifests
+list **1,433 distinct network configurations across 22 tasks** (1,409 + 13 + 7 + 4).
+These counts describe reference validation with the source framework and ONNX Runtime.
+Device support is measured separately, as are 548 synthetic positives and 18 negatives. See
 [multi-task sources](docs/task-expansion.md) and [Paddle sources and replay commands](docs/paddle-models.md).
 
-This change combines lazy sources, reproducible package collection and model
-validity repairs: 548 synthetic positives must pass ONNX checks and CPU reference
-execution; 18 declared negatives must be rejected for their specified reasons.
-See the [scope and reproducible commands](docs/pr-t01-collection.md) and
-[PR review notes](docs/pr-t01-review.md). InfiniTensor execution and numerical
-gating are delivered in subsequent PRs.
+To replay the offline encoders, install the versions listed in their manifest and
+make the InfiniTensor Python bindings available for the second command.
+For segmentation use `catalogs/segmentation.json`, a separate directory and a minimum of 4.
+
+```bash
+infinitensor-test-expand --manifest catalogs/encoders.json --minimum-real-models 7 --data-dir data/encoders --offline --max-size-mb 768
+ITEST_DATA_DIR="$PWD/data/encoders" infinitensor-test-run --manifest catalogs/encoders.json --backend infini-cpu
+```
+
+`--manifest` requires every listed model and checks all outputs against ONNX Runtime
+using the collected inputs. Missing entries, mismatches and execution errors return
+a nonzero exit code. Choose `cpu` for NativeCpu, `infini-cpu` for InfiniOps CPU or
+`nvidia` for CUDA. The new networks use random weights for execution testing.
 
 > Integration test suite for the [InfiniTensor](https://github.com/InfiniTensor/InfiniTensor) deep learning compiler.
 
@@ -221,8 +228,8 @@ A *suite* is a named combination of: source filter, model count, and check type.
 | `torchvision`   | All ~40 torchvision classifiers                       | ~1 min   |
 | `timm_small`    | All small timm models (≤30 MB)                        | ~3 min   |
 | `synthetic`     | All ~1,700 synthetic op-coverage models               | ~3 min   |
-| `correctness`   | 50 small models, with onnxruntime comparison          | ~1 min   |
-| `full`          | Everything: torchvision + timm + synthetic + hf + zoo | ~10 min  |
+| `correctness`   | Up to 50 collected positives sampled round-robin by task, with ORT comparison | varies |
+| `full`          | All collected positives, add `--check-correctness` for ORT comparison | varies |
 | `ci`            | Small correctness subset for CI runs                  | < 60s    |
 
 Define new suites in `src/infinitensor_test/utils/suites.py`.

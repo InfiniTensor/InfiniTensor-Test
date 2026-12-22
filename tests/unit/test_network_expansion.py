@@ -295,3 +295,18 @@ def test_committed_real_network_corpus_has_unique_named_and_structural_ids():
     assert len(diverse["required_tasks"]) >= 13
     assert set(diverse["required_tasks"]) <= {m["task"] for m in diverse["models"]}
     assert all(m["task"] not in {"classification", "segmentation"} for m in diverse["models"])
+
+
+def test_device_corpus_distinct_graphs_and_task_sampling(tmp_path):
+    from infinitensor_test.scripts.run import _sample_tasks
+    from infinitensor_test.models.catalog import ModelCatalog
+    root = Path(__file__).resolve().parents[2] / "catalogs"
+    rows = [row for name in ("real-networks", "paddle-networks", "encoders", "segmentation")
+            for row in json.loads((root / f"{name}.json").read_text(encoding="utf-8"))["models"]]
+    assert len({(r["source"], r["name"]) for r in rows}) == len(rows)
+    assert len({r["architecture_sha256"] for r in rows}) == len(rows)
+    tasks = {r["task"] for r in rows}
+    specs = [ModelSpec(r["name"], ModelSource.LOCAL, ModelCategory(r["task"])) for r in rows]
+    sample = _sample_tasks(ModelCatalog(tmp_path, specs), 50)
+    assert len(sample) == 50
+    assert {s.category.value for s in sample} == tasks

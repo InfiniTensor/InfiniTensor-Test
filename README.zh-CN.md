@@ -1,14 +1,22 @@
 # InfiniTensor-Test
 
-[通用清单](catalogs/real-networks.json)与[飞桨清单](catalogs/paddle-networks.json)合计
-**1422 个去重网络配置、21 种任务**（1409 + 13），新增 OCR、表格结构、图像抠图等任务，
-全部通过 ONNX 检查、参考执行及原始框架/ONNX 全部输出比较。原有 548 个合成正例与 18 个负例另计。
+[通用](catalogs/real-networks.json)、[飞桨](catalogs/paddle-networks.json)、
+[文本编码器](catalogs/encoders.json)和[语义分割](catalogs/segmentation.json)清单合计
+**1433 个去重网络配置、22 种任务**（1409 + 13 + 7 + 4）。
+此处统计原始框架与 ONNX Runtime 的参考验证。设备执行结果、548 个合成正例与 18 个负例分别统计。
 安装与复验见[多任务网络说明](docs/task-expansion.md)和[飞桨模型接入说明](docs/paddle-models.md)。
 
-本分支合并采集基础与模型有效性修复：来源按需加载、确定性完整包缓存，
-以及 548 个合成正例的 ONNX 检查和 CPU 参考执行、18 个明确负例的按原因拒绝验证。
-请先阅读[能力提升及复验命令](docs/pr-t01-collection.md)与[PR 审查说明](docs/pr-t01-review.md)。
-设备执行、全部输出数值比较和严格门禁由后续 PR 交付。
+按清单所列版本安装依赖后，可离线复验文本编码器。第二条命令需要可用的 InfiniTensor
+Python 绑定。复验分割网络时改用 `catalogs/segmentation.json`，指定独立目录并将最低数量改为 4。
+
+```bash
+infinitensor-test-expand --manifest catalogs/encoders.json --minimum-real-models 7 --data-dir data/encoders --offline --max-size-mb 768
+ITEST_DATA_DIR="$PWD/data/encoders" infinitensor-test-run --manifest catalogs/encoders.json --backend infini-cpu
+```
+
+`--manifest` 要求清单中的每个模型均已采集，复用采集输入，逐一比对所有输出。
+模型缺失、数值不符或执行异常都会返回非零退出码。`cpu` 使用 NativeCpu，
+`infini-cpu` 使用 InfiniOps CPU，`nvidia` 使用 CUDA。新增网络采用随机权重，仅验证执行正确性。
 
 > [InfiniTensor](https://github.com/InfiniTensor/InfiniTensor) 深度学习编译器的集成测试套件。
 
@@ -214,8 +222,8 @@ infinitensor-test-report data/results/smoke_*.json -f html
 | `torchvision`  | 全部约 40 个 torchvision 分类器                    | ~1 min   |
 | `timm_small`   | 全部小尺寸 timm 模型（≤30 MB）                     | ~3 min   |
 | `synthetic`    | 全部约 1,700 个合成算子覆盖模型                    | ~3 min   |
-| `correctness`  | 50 个小模型，与 onnxruntime 输出比对               | ~1 min   |
-| `full`         | 全量集合：torchvision + timm + synthetic + hf + zoo | ~10 min  |
+| `correctness`  | 按任务轮询抽取最多 50 个已采集正例，与 ONNX Runtime 比对 | 视模型而定 |
+| `full`         | 全部已采集正例，加 `--check-correctness` 开启数值比对 | 视模型而定 |
 | `ci`           | 面向 CI 场景的小型正确性子集                       | < 60s    |
 
 新增套件请编辑 `src/infinitensor_test/utils/suites.py`。

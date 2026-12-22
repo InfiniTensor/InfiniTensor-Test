@@ -5,19 +5,23 @@ from infinitensor_test.models.spec import ModelSpec, ModelSource, ModelCategory
 from .network_common import create_bounded_model, provenance, select_names
 
 
-HEADS = {"sequence_classification": ("ForSequenceClassification", "text_classification", ["logits"]),
+HEADS = {"encoder": ("Model", "feature_extraction", ["last_hidden_state"]),
+         "sequence_classification": ("ForSequenceClassification", "text_classification", ["logits"]),
          "token_classification": ("ForTokenClassification", "token_classification", ["logits"]),
          "question_answering": ("ForQuestionAnswering", "question_answering", ["start_logits", "end_logits"]),
          "masked_lm": ("ForMaskedLM", "language_modeling", ["logits"])}
 ENTRIES = {f"{family}_{head}": (family, head) for family in ("bert", "distilbert", "electra", "albert_base_v2")
            for head in HEADS}
+ENTRIES.update({f"{family}_encoder": (family, "encoder")
+                for family in ("mobilebert", "roberta", "squeezebert")})
 ENTRIES.update(gpt2_causal_lm=("gpt2", "causal_lm"), t5_small=("t5", "seq2seq"),
                patchtst_forecasting=("patchtst", "forecasting"), patchtsmixer_forecasting=("patchtsmixer", "forecasting"),
                dpt_depth_estimation=("dpt", "depth"), detr_object_detection=("detr", "detection"))
 ENTRIES["time_series_transformer_teacher_forced"] = ("time_series_transformer", "distribution")
 
 
-def build_model(name):
+def build_model(name, limit=None):
+    from copy import deepcopy
     import torch
     import transformers as t
     family, head = ENTRIES[name]
@@ -29,6 +33,7 @@ def build_model(name):
         prefix = "Albert"
     else:
         prefix = {"bert": "Bert", "distilbert": "DistilBert", "electra": "Electra", "gpt2": "GPT2",
+                  "mobilebert": "MobileBert", "roberta": "Roberta", "squeezebert": "SqueezeBert",
                   "t5": "T5", "patchtst": "PatchTST", "patchtsmixer": "PatchTSMixer", "dpt": "DPT", "detr": "Detr"}[family]
         config = getattr(t, prefix + "Config")()
     if family == "detr":
@@ -52,7 +57,10 @@ def build_model(name):
     else:
         suffix, outputs = "ForPrediction", ["prediction_outputs"]
         config.do_mask_input = False
-    network = getattr(t, prefix + suffix)(config)
+    # Resolve lazy imports before entering the meta device context. Constructors
+    # may mutate the config, so the size probe and real model get separate copies.
+    model_class = getattr(t, prefix + suffix)
+    network = create_bounded_model(lambda: model_class(deepcopy(config)), {}, limit)
     contract, _ = invocation(name)
 
     class Invocation(torch.nn.Module):
@@ -95,7 +103,7 @@ def invocation(name):
         # It also avoids tracing the library's Python/vmap mask construction.
         mask = [[0.0 if j <= i and j < 14 else -10000.0 for j in range(16)] for i in range(16)]
         inputs["attention_mask"] = {"shape": [1, 1, 16, 16], "dtype": "float32", "values": [[mask]]}
-    if family in ("bert", "electra", "albert_base_v2"):
+    if family in ("bert", "electra", "albert_base_v2", "mobilebert", "squeezebert"):
         inputs["token_type_ids"] = {"shape": [1, 16], "dtype": "int64", "values": [[0]*8+[1]*8]}
     if head == "seq2seq":
         inputs["decoder_input_ids"] = {"shape": [1, 8], "dtype": "int64", "values": [[0, 101, 2023, 2003, 1037, 3231, 102, 1]]}
@@ -113,7 +121,7 @@ def transformer_specs(params):
             "distribution": "time_series_forecasting", "depth": "depth_estimation", "detection": "detection"}[head]
         contract, outputs = invocation(name)
         def factory(n=name):
-            return create_bounded_model(build_model, {"name": n}, params.get("max_parameter_bytes"))
+            return build_model(n, params.get("max_parameter_bytes"))
         metadata = provenance("transformers", "https://github.com/huggingface/transformers", name, task)
         metadata.update(torch_input_contract=contract, torch_output_names=outputs,
                         configuration="library defaults; ALBERT uses the documented base-v2 dimensions; attention=eager; use_cache=False")

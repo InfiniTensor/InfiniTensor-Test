@@ -1,0 +1,101 @@
+{
+  "schema_version": 1,
+  "description": "Offline networks with random weights, verified against PyTorch and ONNX Runtime.",
+  "seed": 42,
+  "required_tasks": [
+    "feature_extraction"
+  ],
+  "libraries": {
+    "torch": "2.7.1+cpu",
+    "transformers": "4.57.1",
+    "numpy": "2.2.6",
+    "onnx": "1.23.2",
+    "onnxruntime": "1.23.2"
+  },
+  "models": [
+    {
+      "source": "transformers",
+      "name": "albert_base_v2_encoder",
+      "task": "feature_extraction",
+      "input_shape": [
+        1,
+        16
+      ],
+      "architecture_sha256": "0c6be57d8f53ccbdf3c473a5fda5237656d477af142ff60f0b0282fbe9299c2d",
+      "inputs_sha256": "7efc05494ea834b84b767cc0f729ccaef6db105819492f05540fa63136f93ac3",
+      "max_size_mb": 768
+    },
+    {
+      "source": "transformers",
+      "name": "bert_encoder",
+      "task": "feature_extraction",
+      "input_shape": [
+        1,
+        16
+      ],
+      "architecture_sha256": "d5576c12d64b4daa11dc6895d5ec91f70f186ab45b92c119a70a9d8a8467741d",
+      "inputs_sha256": "7efc05494ea834b84b767cc0f729ccaef6db105819492f05540fa63136f93ac3",
+      "max_size_mb": 768
+    },
+    {
+      "source": "transformers",
+      "name": "distilbert_encoder",
+      "task": "feature_extraction",
+      "input_shape": [
+        1,
+        16
+      ],
+      "architecture_sha256": "fcfab51d9dec2d7306e52156f204aa3d0a91fc0aba801dd1489480175ccdd8a0",
+      "inputs_sha256": "e49318df2b78ec437ce4f64723479127855c96177b091833d21a608b536cb147",
+      "max_size_mb": 768
+    },
+    {
+      "source": "transformers",
+      "name": "electra_encoder",
+      "task": "feature_extraction",
+      "input_shape": [
+        1,
+        16
+      ],
+      "architecture_sha256": "ed1a071846948ef5b100dfb50ac4c0f8832f07c65e34aa8cf6fac4a87a77a3d6",
+      "inputs_sha256": "7efc05494ea834b84b767cc0f729ccaef6db105819492f05540fa63136f93ac3",
+      "max_size_mb": 768
+    },
+    {
+      "source": "transformers",
+      "name": "mobilebert_encoder",
+      "task": "feature_extraction",
+      "input_shape": [
+        1,
+        16
+      ],
+      "architecture_sha256": "b6f3238c367062ccef9f3ddd067116b8bd9f0393b1008230047be04df8d87f0c",
+      "inputs_sha256": "7efc05494ea834b84b767cc0f729ccaef6db105819492f05540fa63136f93ac3",
+      "max_size_mb": 768
+    },
+    {
+      "source": "transformers",
+      "name": "roberta_encoder",
+      "task": "feature_extraction",
+      "input_shape": [
+        1,
+        16
+      ],
+      "architecture_sha256": "806715c33d4e4fd89faba3b926bcadf5ff866b276df7ac067ac09f389785c63d",
+      "inputs_sha256": "e49318df2b78ec437ce4f64723479127855c96177b091833d21a608b536cb147",
+      "max_size_mb": 768
+    },
+    {
+      "source": "transformers",
+      "name": "squeezebert_encoder",
+      "task": "feature_extraction",
+      "input_shape": [
+        1,
+        16
+      ],
+      "architecture_sha256": "8bd97b1755010312a26b2572ebe700592d5b19ae80ef418de5fa52b9ad39ba61",
+      "inputs_sha256": "7efc05494ea834b84b767cc0f729ccaef6db105819492f05540fa63136f93ac3",
+      "max_size_mb": 768
+    }
+  ]
+}

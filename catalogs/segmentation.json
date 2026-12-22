@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "description": "Offline networks with random weights, verified against PyTorch and ONNX Runtime.",
+  "seed": 42,
+  "required_tasks": [
+    "segmentation"
+  ],
+  "libraries": {
+    "torch": "2.9.1+cpu",
+    "torchvision": "0.24.1+cpu",
+    "numpy": "1.26.4",
+    "onnx": "1.17.0",
+    "onnxruntime": "1.20.1"
+  },
+  "models": [
+    {
+      "source": "torchvision_tasks",
+      "name": "deeplabv3_mobilenet_v3_large",
+      "task": "segmentation",
+      "input_shape": [
+        1,
+        3,
+        224,
+        224
+      ],
+      "architecture_sha256": "99f0cd82b7fd1b0c2532c7b9217c24d34868504072035960bf37157d5727c53c",
+      "inputs_sha256": "a6339baf1b087c08d5a61bcaf09a533b2db57cc377b78781c632399d37483c91",
+      "max_size_mb": 768
+    },
+    {
+      "source": "torchvision_tasks",
+      "name": "deeplabv3_resnet50",
+      "task": "segmentation",
+      "input_shape": [
+        1,
+        3,
+        224,
+        224
+      ],
+      "architecture_sha256": "7fc02fb252b376de0f3c7e016a5a652adfd2669a779996261ae5283fabbcf0c3",
+      "inputs_sha256": "a6f344c442c3b55be74f2d1e280d750430db3f6135ef68b2b361e7a3a21c0408",
+      "max_size_mb": 768
+    },
+    {
+      "source": "torchvision_tasks",
+      "name": "fcn_resnet50",
+      "task": "segmentation",
+      "input_shape": [
+        1,
+        3,
+        224,
+        224
+      ],
+      "architecture_sha256": "56fd6a71de5d7467e9d1ce17466bb5259e511a349c9b631891868a3315a7105a",
+      "inputs_sha256": "f85904dd42265ceb2fecbd8bac77ca5ac658b4b2550424773cb59fe7541467a1",
+      "max_size_mb": 768
+    },
+    {
+      "source": "torchvision_tasks",
+      "name": "lraspp_mobilenet_v3_large",
+      "task": "segmentation",
+      "input_shape": [
+        1,
+        3,
+        224,
+        224
+      ],
+      "architecture_sha256": "b8e44c3f9ecbf705585ef7d35863221d46cc4e1735e25a422a44755a495fc52e",
+      "inputs_sha256": "edfdc7116c1d3384618eb98b95305402665a193ca8e71e226ae04b11a5c21195",
+      "max_size_mb": 768
+    }
+  ]
+}

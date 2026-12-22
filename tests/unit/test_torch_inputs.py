@@ -58,6 +58,9 @@ def test_new_sources_remain_lazy_and_discoverable():
 def test_text_and_time_series_contracts_have_real_task_inputs():
     from infinitensor_test.models.sources.transformers_source import invocation
     qa, outputs = invocation("bert_question_answering")
+    encoder, hidden = invocation("bert_encoder")
+    assert encoder == qa and hidden == ["last_hidden_state"]
+    assert set(invocation("roberta_encoder")[0]) == {"input_ids", "attention_mask"}
     assert set(qa) == {"input_ids", "attention_mask", "token_type_ids"}
     assert outputs == ["start_logits", "end_logits"]
     forecast, _ = invocation("patchtst_forecasting")

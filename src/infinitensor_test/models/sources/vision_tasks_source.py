@@ -1,4 +1,4 @@
-"""Official video, optical-flow and end-to-end detection/pose networks."""
+"""Official video, optical-flow, segmentation and detection/pose networks."""
 
 from infinitensor_test.models.registry import register_source
 from infinitensor_test.models.spec import ModelSpec, ModelSource, ModelCategory
@@ -6,6 +6,9 @@ from .network_common import create_bounded_model, provenance, select_names
 
 
 ENTRIES = {
+    **{n: ("segmentation", "segmentation", [1, 3, 224, 224]) for n in (
+        "fcn_resnet50", "deeplabv3_resnet50", "deeplabv3_mobilenet_v3_large",
+        "lraspp_mobilenet_v3_large")},
     **{n: ("video", "video_classification", [1, 3, 8, 112, 112])
        for n in ("r3d_18", "mc3_18", "r2plus1d_18", "s3d", "mvit_v1_b", "swin3d_t")},
     **{n: ("optical_flow", "optical_flow", [1, 3, 128, 128]) for n in ("raft_small", "raft_large")},
@@ -25,10 +28,10 @@ def build_model(name):
     import torchvision.models as models
     family, task, _ = ENTRIES[name]
     kwargs = {"weights": None}
-    if family == "detection":
+    if family in ("detection", "segmentation"):
         kwargs["weights_backbone"] = None
     network = getattr(getattr(models, family), name)(**kwargs)
-    if family == "video":
+    if family in ("video", "segmentation"):
         return network
     class Invocation(torch.nn.Module):
         def __init__(self):
@@ -60,6 +63,8 @@ def vision_task_specs(params):
         names = ["image1", "image2"] if family == "optical_flow" else ["x"]
         metadata["torch_input_contract"] = {n: {"shape": shape, "dtype": "float32", "uniform": [0.1, 0.9]}
                                              for n in names}
+        if family == "segmentation":
+            metadata["torch_output_names"] = ["out"]
         if family == "detection":
             metadata["torch_output_names"] = ["boxes", "labels", "scores"]
             if task == "instance_segmentation":
