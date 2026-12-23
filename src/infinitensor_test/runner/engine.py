@@ -31,10 +31,11 @@ import numpy as np
 
 from infinitensor_test.config import Settings
 from infinitensor_test.models.catalog import ModelCatalog
+from infinitensor_test.models.inventory import architecture_digest
 from infinitensor_test.models.spec import ModelSpec
 from infinitensor_test.artifacts import digest, model_manifest
 from infinitensor_test.models.validation import (
-    ModelValidationError, array_info, prepare_reference_inputs, run_reference,
+    ModelValidationError, array_info, prepare_reference_inputs, run_reference, validation_environment,
 )
 from infinitensor_test.runner.result import (
     TestResult,
@@ -172,6 +173,9 @@ class TestEngine:
         self.iterations = iterations
         self.max_inference_time_s = max_inference_time_s
         self.seed = seed if seed is not None else settings.random_seed
+        if check_correctness:
+            from infinitensor_test import __version__
+            self.versions = {"infinitensor_test": __version__, **validation_environment()}
         # Probe InfiniTensor import
         if not _ensure_infinitensor_importable(settings):
             raise RuntimeError(
@@ -203,6 +207,7 @@ class TestEngine:
             tags=list(spec.tags),
             suite=suite,
             metadata={"backend": self.backend, "device_id": self.device_id,
+                      "seed": self.seed, "warmup": self.warmup, "iterations": self.iterations,
                       "source_id": spec.source_id, "task": spec.metadata.get("task", spec.category.value)},
         )
 
@@ -216,10 +221,19 @@ class TestEngine:
         # 1. Load
         try:
             t0 = time.time()
-            fingerprint = spec.metadata.get("model_sha256")
-            if self.check_correctness and fingerprint and model_manifest(spec.path)["sha256"] != fingerprint:
-                raise ValueError("model or external weights changed since collection")
+            if self.check_correctness:
+                base.metadata["versions"] = self.versions
+                base.metadata["tolerance"] = self.tolerance
+                base.metadata["model_sha256"] = model_manifest(spec.path)["sha256"]
+                fingerprint = spec.metadata.get("model_sha256")
+                if fingerprint and base.metadata["model_sha256"] != fingerprint:
+                    raise ValueError("model or external weights changed since collection")
             model_proto = onnx.load(str(spec.path))
+            if self.check_correctness:
+                base.metadata["architecture_sha256"] = architecture_digest(model_proto)
+                expected = spec.metadata.get("expected_architecture_sha256")
+                if expected and base.metadata["architecture_sha256"] != expected:
+                    raise ValueError("architecture mismatch with manifest")
             base.load_time_s = time.time() - t0
             base.n_nodes = len(model_proto.graph.node)
         except Exception as e:
@@ -234,8 +248,10 @@ class TestEngine:
         try:
             inputs, symbols = prepare_reference_inputs(model_proto, spec, self.seed)
             fingerprint = spec.metadata.get("validation", {}).get("inputs_sha256")
-            if fingerprint and (spec.metadata.get("input_file") or suite == "manifest"):
-                if digest(array_info(inputs)) != fingerprint:
+            verify_inputs = fingerprint and (spec.metadata.get("input_file") or suite == "manifest")
+            if self.check_correctness or verify_inputs:
+                base.metadata["inputs_sha256"] = digest(array_info(inputs))
+                if verify_inputs and base.metadata["inputs_sha256"] != fingerprint:
                     raise ModelValidationError("input_configuration_error", "inputs changed since collection")
             if inputs:
                 base.input_shape = list(next(iter(inputs.values())).shape)

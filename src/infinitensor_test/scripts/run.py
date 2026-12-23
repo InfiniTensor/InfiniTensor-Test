@@ -10,6 +10,7 @@ import json
 import math
 import sys
 from collections import defaultdict
+from dataclasses import replace
 from itertools import islice, zip_longest
 from pathlib import Path
 
@@ -21,8 +22,6 @@ from infinitensor_test.runner.subprocess_runner import SubprocessTestEngine
 
 def _manifest_catalog(catalog, path):
     """Select the exact collected invocations from an expansion manifest."""
-    from infinitensor_test.models.inventory import architecture_digest
-
     manifest = json.loads(path.read_text(encoding="utf-8"))
     rows = manifest["models"]
     if not isinstance(rows, list) or not rows:
@@ -46,9 +45,9 @@ def _manifest_catalog(catalog, path):
         if row.get("task") and row["task"] != spec.metadata.get("task", spec.category.value):
             raise ValueError(f"task mismatch for {key}")
         if row.get("architecture_sha256"):
-            actual = spec.metadata.get("architecture_sha256") or architecture_digest(spec.path)
-            if actual != row["architecture_sha256"]:
-                raise ValueError(f"architecture mismatch for {key}")
+            # The worker verifies the graph it actually loads, before specialization.
+            spec = replace(spec, metadata={**spec.metadata,
+                                           "expected_architecture_sha256": row["architecture_sha256"]})
         if row.get("inputs_sha256"):
             if spec.metadata.get("validation", {}).get("inputs_sha256") != row["inputs_sha256"]:
                 raise ValueError(f"input mismatch for {key}")
@@ -59,6 +58,24 @@ def _manifest_catalog(catalog, path):
     if missing:
         raise ValueError(f"missing required tasks: {sorted(missing)}")
     return ModelCatalog(catalog.models_dir, selected), manifest.get("seed")
+
+
+def _suite_catalog(catalog, sources):
+    """Match plugins even when their members were collected via a larger source."""
+    from infinitensor_test.models.registry import get_source
+
+    subsets = [src for src in sources if src.startswith("synthetic_") and src != "synthetic_full"]
+    synthetic = {s.name for src in subsets for s in get_source(src)()}
+
+    def matches(spec):
+        if spec.source == ModelSource.SYNTHETIC:
+            return "synthetic_full" in sources or spec.name in synthetic
+        if spec.source == ModelSource.TIMM and "timm_small" in sources:
+            return 0 < spec.size_hint_bytes <= 30 * 1024**2
+        ids = {spec.source_id or spec.source.value, *spec.metadata.get("source_ids", [])}
+        return not ids.isdisjoint(sources)
+
+    return ModelCatalog(catalog.models_dir, [s for s in catalog if matches(s)])
 
 
 def _sample_tasks(catalog, limit):
@@ -121,12 +138,7 @@ def main(argv=None):
         from infinitensor_test.utils.suites import get_suite
         s = get_suite(args.suite)
         if s.sources and not args.sources and args.suite not in ("correctness", "full"):
-            # Suites describe collection plugins. At execution time a family
-            # can have been collected via either the full or a subset plugin.
-            args.sources = [
-                next((family for family in ModelSource if source.startswith(family.value + "_")), source)
-                for source in s.sources
-            ]
+            catalog = _suite_catalog(catalog, s.sources)
         if s.limit and not args.limit:
             args.limit = s.limit
         if s.check_correctness and not args.check_correctness:

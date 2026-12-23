@@ -161,7 +161,8 @@ def _staging_package(root):
 def _materialize_one(spec, models_dir, max_size_bytes, force=False, seed=42):
     root = _package_root(spec, models_dir)
     current = root / "current.json"
-    for key in ("collection_error", "collection_error_code", "validation", "model_sha256", "cache_hit"):
+    for key in ("collection_error", "collection_error_code", "validation", "model_sha256",
+                "architecture_sha256", "cache_hit"):
         spec.metadata.pop(key, None)
     spec.skip_reason = None
     try:

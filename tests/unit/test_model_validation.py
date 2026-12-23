@@ -31,8 +31,16 @@ def fixture(tmp_path, nodes=None, dtype=T.FLOAT, shape=(2,), **kwargs):
 
 
 def test_complete_548_positive_and_18_negative_reference_validation(tmp_path):
+    from infinitensor_test.scripts.run import _suite_catalog
+    from infinitensor_test.utils.suites import get_suite
+
     specs = get_source("synthetic_full")({"seed": 42})
     assert len(specs) == 566 and len({s.name for s in specs}) == 566
+    ci = _suite_catalog(ModelCatalog(tmp_path, specs), get_suite("ci").sources).filter()
+    assert {s.name for s in ci} == {
+        s.name for src in ("synthetic_shape", "synthetic_elementwise", "synthetic_matmul")
+        for s in get_source(src)() if not s.expected_rejection
+    }
     states, reasons = Counter(), Counter()
     for spec in specs:
         path = tmp_path / "model.onnx"
@@ -348,6 +356,19 @@ def test_device_checks_named_collected_invocation(tmp_path, monkeypatch, fault):
         assert "diverged" in result.error_message
 
 
+def test_suite_filters_before_sampling(tmp_path):
+    from infinitensor_test.scripts.run import _suite_catalog
+    from infinitensor_test.utils.suites import get_suite
+
+    specs = [ModelSpec(name, ModelSource.TIMM, ModelCategory.CLASSIFICATION,
+                       size_hint_bytes=30 * 1024**2 + i, source_id=name)
+             for i, name in enumerate(("timm", "timm_small"))]
+    specs.append(ModelSpec("fcn", ModelSource.TORCHVISION, ModelCategory.SEGMENTATION,
+                           source_id="torchvision_tasks"))
+    catalog = ModelCatalog(tmp_path, specs)
+    assert list(_suite_catalog(catalog, get_suite("quick").sources)) == specs[:1]
+
+
 def test_correctness_sampling_interleaves_tasks(tmp_path):
     from infinitensor_test.scripts.run import _sample_tasks
 
@@ -357,10 +378,11 @@ def test_correctness_sampling_interleaves_tasks(tmp_path):
 
 
 def test_device_cli_isolates_worker_and_propagates_failure(tmp_path, monkeypatch):
+    from infinitensor_test.models.inventory import architecture_digest
     from infinitensor_test.scripts import run
 
     cfg = Settings.from_dict({"data_dir": tmp_path, "infinitensor_python_path": tmp_path})
-    _, spec = fixture(tmp_path)
+    model, spec = fixture(tmp_path)
     spec.source = ModelSource.PADDLEOCR
     ModelCatalog(cfg.models_dir, [spec]).save()
     monkeypatch.setattr(run, "get_settings", lambda: cfg)
@@ -396,16 +418,32 @@ class OnnxStub:
     assert run.main(["--suite", "full", "--check-correctness", "--device-id", "2"]) == 0
     assert run.main(["--suite", "correctness", "--device-id", "2"]) == 0
     manifest = tmp_path / "selection.json"
-    row = {"source": "paddleocr", "name": spec.name}
+    row = {"source": "paddleocr", "name": spec.name, "architecture_sha256": architecture_digest(spec.path)}
     manifest.write_text(json.dumps({"models": [row]}))
     monkeypatch.setenv("FAULT", "incorrect")
     assert run.main(["--manifest", str(manifest), "--device-id", "2"]) == 1
     result = json.loads(next(cfg.results_dir.glob("manifest_*.json")).read_text())
     assert result["summary"]["by_status"] == {"incorrect": 1}
+    assert result["results"][0]["metadata"]["architecture_sha256"] == row["architecture_sha256"]
     for rows in ([row, row], [row, dict(row, name="absent")], [dict(row, inputs_sha256="changed")]):
         manifest.write_text(json.dumps({"models": rows}))
         with pytest.raises(SystemExit, match="2"):
             run.main(["--manifest", str(manifest)])
+    # A valid replacement package must not pass under a stale catalog digest.
+    model.graph.node[0].op_type = "Neg"
+    replacement = copy.deepcopy(spec)
+    replacement.factory = lambda: model
+    replacement.metadata["architecture_sha256"] = row["architecture_sha256"]
+    assert collector._materialize_one(replacement, cfg.models_dir, 1024**2, force=True)
+    assert "architecture_sha256" not in replacement.metadata
+    replacement.metadata["architecture_sha256"] = row["architecture_sha256"]
+    ModelCatalog(cfg.models_dir, [replacement]).save()
+    manifest.write_text(json.dumps({"models": [row]}))
+    cfg.results_dir = tmp_path / "stale"
+    assert run.main(["--manifest", str(manifest), "--device-id", "2"]) == 1
+    result = json.loads(next(cfg.results_dir.glob("manifest_*.json")).read_text())
+    assert result["summary"]["by_status"] == {"load_fail": 1}
+    assert "architecture mismatch" in result["results"][0]["error_message"]
     spec.size_hint_bytes = 0
     ModelCatalog(cfg.models_dir, [spec]).save()
     for fault, status in [("", "ok"), ("incorrect", "incorrect"), ("crash", "error"),

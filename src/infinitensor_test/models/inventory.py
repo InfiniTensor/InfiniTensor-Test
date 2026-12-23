@@ -10,8 +10,9 @@ from onnx import helper, numpy_helper
 from infinitensor_test.artifacts import digest
 
 
-def architecture_digest(path):
-    model = onnx.load(str(path))
+def architecture_digest(model):
+    if not isinstance(model, onnx.ModelProto):
+        model = onnx.load(str(model))
 
     def tensor(t, constant=False):
         info = {"dtype": t.data_type, "shape": list(t.dims)}
